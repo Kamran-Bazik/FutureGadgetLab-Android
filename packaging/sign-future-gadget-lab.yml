@@ -1,0 +1,84 @@
+# Belongs in .github/workflows/ of the private repository that holds the signing key,
+# not in this one. It is a copy of sign-okabe-apk.yml for this app.
+# It reads the unsigned APK from a run of this repository, so this repository has to be public.
+name: Sign Future Gadget Lab
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Number of the build run in the app's repository
+        required: true
+      sha256:
+        description: SHA-256 of app-release-unsigned.apk from that run
+        required: true
+      out_name:
+        description: Name of the signed file, such as FutureGadgetLab-1.0.0-okabe.apk
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_REPO: Kamran-Bazik/FutureGadgetLab-Android
+  OKABE_CERT_SHA256: 5487bba655b75523bcbb0f235f5afeb76bc8c0cc85f0b212ad5fcfbbc436bd54
+  EXPECTED_PACKAGE: io.github.kamran_bazik.gadgetlab
+
+jobs:
+  sign:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Get the unsigned APK and check its hash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          SHA: ${{ inputs.sha256 }}
+          OUT: ${{ inputs.out_name }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$SHA" =~ ^[0-9a-f]{64}$ && "$OUT" =~ ^[A-Za-z0-9._-]+\.apk$ ]]
+          gh run download "$RUN_ID" -R "$SOURCE_REPO" -n future-gadget-lab-unsigned -D in
+          mv in/app-release-unsigned.apk unsigned.apk
+          echo "$SHA  unsigned.apk" | sha256sum -c -
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          echo "BT=$bt" >> "$GITHUB_ENV"
+          "${bt}aapt2" dump badging unsigned.apk > badging.txt
+          grep -F "package: name='$EXPECTED_PACKAGE'" badging.txt
+
+      - name: Sign
+        env:
+          KEYSTORE_B64: ${{ secrets.OKABE_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.OKABE_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.OKABE_KEYSTORE_ALIAS }}
+          OUT: ${{ inputs.out_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KS_ALIAS" ]; then echo "::error::Signing secrets missing"; exit 1; fi
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/okabe.p12"
+          mkdir -p out
+          "${BT}zipalign" -P 16 -f 4 unsigned.apk aligned.apk
+          "${BT}apksigner" sign --ks "$RUNNER_TEMP/okabe.p12" --ks-type PKCS12 --ks-key-alias "$KS_ALIAS" \
+            --ks-pass env:KS_PASS --key-pass env:KS_PASS --v4-signing-enabled false --out "out/$OUT" aligned.apk
+
+      - name: Wipe the key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/okabe.p12"
+
+      - name: Check the signature
+        env:
+          OUT: ${{ inputs.out_name }}
+        run: |
+          set -euo pipefail
+          "${BT}apksigner" verify --verbose --print-certs "out/$OUT" | tee certs.txt
+          grep -q "SHA-256 digest: $OKABE_CERT_SHA256" certs.txt
+          "${BT}zipalign" -c -P 16 4 "out/$OUT"
+          cd out && sha256sum "$OUT" | tee SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: okabe-apk-signed
+          path: out/
+          if-no-files-found: error
+          retention-days: 30

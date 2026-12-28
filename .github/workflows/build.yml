@@ -1,0 +1,90 @@
+name: Build
+
+# Tests, then an unsigned release APK. No secrets are used here; signing is a separate workflow.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+env:
+  GRADLE_VERSION: 9.8.2
+  GRADLE_SHA256: 21bd5da2de49b642904077f38c0efdc7778e92b3ed0889392dca61b97e389607
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Get Gradle and check its hash
+        run: |
+          set -euo pipefail
+          zip="gradle-${GRADLE_VERSION}-bin.zip"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$zip" "https://services.gradle.org/distributions/$zip"
+          echo "$GRADLE_SHA256  $RUNNER_TEMP/$zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/$zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/gradle-${GRADLE_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Accept the Android SDK licences
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Unit tests
+        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest
+
+      - name: Keep the test report when a test fails
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-report
+          path: app/build/reports/tests/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Build the release APK
+        run: gradle --no-daemon --stacktrace :app:assembleRelease
+
+      - name: Check what was built
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          apk=out/app-release-unsigned.apk
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$apk"
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          "${bt}aapt2" dump badging "$apk" > badging.txt
+          grep -F "package: name='io.github.kamran_bazik.gadgetlab'" badging.txt
+          if grep -q "application-debuggable" badging.txt; then echo "::error::The APK is debuggable"; exit 1; fi
+          sed -n "s/^uses-permission: name='\([^']*\)'.*/\1/p" badging.txt | sort -u > permissions.txt
+          sort -u > expected.txt <<'LIST'
+          android.permission.ACCESS_NETWORK_STATE
+          android.permission.INTERNET
+          android.permission.POST_NOTIFICATIONS
+          android.permission.RECEIVE_BOOT_COMPLETED
+          android.permission.REQUEST_INSTALL_PACKAGES
+          io.github.kamran_bazik.gadgetlab.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION
+          LIST
+          diff expected.txt permissions.txt
+          if "${bt}apksigner" verify "$apk" > /dev/null 2>&1; then echo "::error::Expected an unsigned APK"; exit 1; fi
+          cd out
+          sha256sum app-release-unsigned.apk | tee SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: future-gadget-lab-unsigned
+          path: out/
+          if-no-files-found: error
+          retention-days: 30

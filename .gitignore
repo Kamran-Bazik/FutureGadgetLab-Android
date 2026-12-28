@@ -1,0 +1,14 @@
+# His own list (names of private repos) stays on this PC and never goes to GitHub.
+my-list/
+
+.gradle/
+.kotlin/
+build/
+local.properties
+.idea/
+*.iml
+*.apk
+*.jks
+*.keystore
+*.p12
+signing.properties
